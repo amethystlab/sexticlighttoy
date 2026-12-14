@@ -3,9 +3,8 @@
 // click_through_show: a show program for fixture 2, driven by a 4-button RF remote
 // (RX480E receiver on D6..D9).
 //
-// The story: a spell is cast, but it's too weak -- a dim purple that flickers
-// like a failing bulb, then sputters out.  Later the spell works: purple comes
-// up in stages, then the rainbow builds, one color at a time, until all are lit.
+// The story: a spell is cast.  Purple comes up in stages, then the rainbow
+// builds, one color at a time, until all are lit.
 //
 //   A  advance           (does nothing on the last step)
 //   B  go back           (short fade to the steady state of the previous step)
@@ -22,7 +21,7 @@
 #define NUM_COLORS 7            // 7 or 6.  in the 6 case DROPPED_COLOR is left out.
 #define DROPPED_COLOR INDIGO    // which color disappears when NUM_COLORS == 6
 
-#define USE_GAMMA 1             // 1: fades are perceptually even.  0: raw linear PWM.
+#define USE_GAMMA 0             // 1: fades are perceptually even.  0: raw linear PWM.
 #define GAMMA 2.6
 
 #define BACK_FADE_SECONDS 1.0   // B: recovery fade to the previous step
@@ -30,20 +29,24 @@
 
 #define REHEARSAL_SPEEDUP 1     // e.g. 10 makes every show fade 10x faster, for testing
 
-// purple, during the opening steps.  levels are perceptual brightness, 0..1.
-#define SPELL_FAIL_LEVEL   0.25 // step 1: the failed spell, which flickers
-#define PURPLE_DIM_LEVEL   0.25 // step 3
-#define PURPLE_MID_LEVEL   0.55 // step 4
-                                // step 5 is full
+#define TIMING_LOG 1            // 1: print millis() every 500 frames, to compare with a real clock
 
-// fade time, in seconds, to reach each opening step.  (step 2 is a cut.)
-const float OPENING_FADE_SECONDS[6] = {
+// the dimmest visible output: PWM value on a color's brightest channel.  fades
+// skip the invisible stretch below this, so a press shows up at once.  raise it
+// if the first lit level is too faint to notice.
+#define MIN_LIT_PWM 1
+
+// purple, during the opening steps.  levels are perceptual brightness, 0..1.
+#define PURPLE_DIM_LEVEL   0.25 // step 1
+#define PURPLE_MID_LEVEL   0.55 // step 2
+                                // step 3 is full
+
+// fade time, in seconds, to reach each opening step.
+const float OPENING_FADE_SECONDS[4] = {
   0,     // step 0: black (not used; start, or D)
-  12,    // step 1: fade up to the failing spell
-  0,     // step 2: black, after one last sputter
-  12,    // step 3: dim purple
-  12,    // step 4: brighter purple
-  15,    // step 5: full purple
+  0.5,    // step 1: dim purple
+  0.5,    // step 2: brighter purple
+  0.5,    // step 3: full purple
 };
 
 // the remote.  set for the RX480E: momentary, active-high.
@@ -69,10 +72,10 @@ const PaletteEntry PALETTE[ALL_COLORS] = {
   {"purple", 160,   0, 255,   0},
   {"indigo",  75,   0, 255,  60},
   {"blue",     0,   0, 255,  60},
-  {"green",    0, 255,   0,  90},
-  {"yellow", 255, 200,   0,  90},
-  {"orange", 255,  80,   0, 120},
-  {"red",    255,   0,   0, 120},
+  {"green",    0, 255,   0,  60},
+  {"yellow", 255, 200,   0,  60},
+  {"orange", 255,  80,   0,  60},
+  {"red",    255,   0,   0,  60},
 };
 
 
@@ -97,7 +100,8 @@ const uint8_t CONE_GROUP[20] =        {0, 0, 0, 4, 1, 1, 5, 4, 4, 4, 3, 3, 2, 2,
 #define NUM_PIXELS_PER_GROUP 7
 #define NUM_PIXELS (NUM_CONES * NUM_PIXELS_PER_GROUP)
 
-#define NUM_OPENING_STEPS 6                            // steps 0..5
+#define NUM_OPENING_STEPS 4                            // steps 0..3
+#define FULL_PURPLE_STEP (NUM_OPENING_STEPS - 1)       // after this, one color per step
 #define NUM_STEPS (NUM_OPENING_STEPS + NUM_COLORS - 1) // then one step per further color
 #define LAST_STEP (NUM_STEPS - 1)
 
@@ -107,13 +111,12 @@ uint8_t active_color[NUM_COLORS];  // palette index of each group, in rainbow or
 
 // show state.  levels are perceptual brightness per color group, 0..1.
 uint8_t       g_step = 0;
-float         g_level[NUM_COLORS];        // what is displayed now (before flicker)
+float         g_level[NUM_COLORS];        // what is displayed now
 float         g_fade_from[NUM_COLORS];
 float         g_fade_to[NUM_COLORS];
 unsigned long g_fade_start_ms[NUM_COLORS];     // each group fades on its own clock, so
 unsigned long g_fade_duration_ms[NUM_COLORS];  // advancing never stretches an unfinished fade
-bool          g_sputtering = false;
-unsigned long g_sputter_start_ms = 0;
+float         g_min_lit[NUM_COLORS];      // lowest level that actually lights, per group
 
 
 /////////////////////////////// color output ////////////////////////////////
@@ -155,12 +158,11 @@ void render(const float *levels) {
 void stepTarget(uint8_t step, float *levels) {
   for (uint8_t i = 0; i < NUM_COLORS; ++i) levels[i] = 0;
   switch (step) {
-    case 0: case 2: break;
-    case 1: levels[0] = SPELL_FAIL_LEVEL; break;
-    case 3: levels[0] = PURPLE_DIM_LEVEL; break;
-    case 4: levels[0] = PURPLE_MID_LEVEL; break;
-    default:  // step 5 and on: full purple, plus one more full color per step
-      for (uint8_t i = 0; i <= step - 5 && i < NUM_COLORS; ++i) levels[i] = 1;
+    case 0: break;
+    case 1: levels[0] = PURPLE_DIM_LEVEL; break;
+    case 2: levels[0] = PURPLE_MID_LEVEL; break;
+    default:  // full purple step and on: full purple, plus one more full color per step
+      for (uint8_t i = 0; i <= step - FULL_PURPLE_STEP && i < NUM_COLORS; ++i) levels[i] = 1;
       break;
   }
 }
@@ -169,7 +171,7 @@ void stepTarget(uint8_t step, float *levels) {
 unsigned long stepFadeMs(uint8_t step) {
   float seconds = (step < NUM_OPENING_STEPS)
                     ? OPENING_FADE_SECONDS[step]
-                    : PALETTE[active_color[step - 5]].fade_seconds;
+                    : PALETTE[active_color[step - FULL_PURPLE_STEP]].fade_seconds;
   return (unsigned long)(seconds * 1000.0 / REHEARSAL_SPEEDUP);
 }
 
@@ -179,7 +181,6 @@ unsigned long stepFadeMs(uint8_t step) {
 // without it (B, D), every group re-fades, so all arrive within fade_ms.
 void goToStep(uint8_t step, unsigned long fade_ms, bool keep_unchanged) {
   g_step = step;
-  g_sputtering = false;
   float target[NUM_COLORS];
   stepTarget(step, target);
   unsigned long now = millis();
@@ -193,68 +194,41 @@ void goToStep(uint8_t step, unsigned long fade_ms, bool keep_unchanged) {
 
   Serial.print(F("step ")); Serial.print(step); Serial.print(F(" of ")); Serial.print(LAST_STEP);
   Serial.print(F(", fade ")); Serial.print(fade_ms / 1000.0); Serial.print(F("s"));
-  if (step > 5) { Serial.print(F(", adding ")); Serial.print(PALETTE[active_color[step - 5]].name); }
+  if (step > FULL_PURPLE_STEP) {
+    Serial.print(F(", adding ")); Serial.print(PALETTE[active_color[step - FULL_PURPLE_STEP]].name);
+  }
   Serial.println();
 }
 
+// the part of a fade below g_min_lit is invisible, so skip it: a fade up from
+// dark starts at the first lit level, and a fade down to dark ends there and
+// then drops to its real target.
 void updateFade(unsigned long now) {
   for (uint8_t i = 0; i < NUM_COLORS; ++i) {
     unsigned long elapsed = now - g_fade_start_ms[i];
     if (elapsed >= g_fade_duration_ms[i]) {
       g_level[i] = g_fade_to[i];
     } else {
+      float from = g_fade_from[i], to = g_fade_to[i];
+      if (to > from && from < g_min_lit[i]) from = g_min_lit[i];
+      if (to < from && to < g_min_lit[i]) to = g_min_lit[i];
       float t = (float)elapsed / g_fade_duration_ms[i];
-      g_level[i] = g_fade_from[i] + t * (g_fade_to[i] - g_fade_from[i]);
+      g_level[i] = from + t * (to - from);
     }
   }
 }
 
-bool fadeDone(uint8_t group, unsigned long now) {
-  return now - g_fade_start_ms[group] >= g_fade_duration_ms[group];
+// perceptual level at which a group's brightest channel first rounds to MIN_LIT_PWM
+float minLitLevel(const PaletteEntry &p) {
+  uint8_t cmax = max(p.r, max(p.g, p.b));
+  if (cmax == 0) return 0;
+  float scale = (MIN_LIT_PWM - 0.45) / cmax;  // render() rounds with +0.5; stay clear of the edge
+#if USE_GAMMA
+  return pow(scale, 1.0 / GAMMA);
+#else
+  return scale;
+#endif
 }
-
-
-/////////////////////////////// flicker & sputter ///////////////////////////
-
-// failing light bulb: mostly steady, with irregular bursts of brief dips,
-// some of them dropping all the way out.  returns a multiplier on the level.
-float flickerFactor(unsigned long now) {
-  static float factor = 1;
-  static unsigned long next_change = 0;
-  static uint8_t burst_left = 0;
-  static bool in_dip = false;
-
-  if ((long)(now - next_change) < 0) return factor;
-
-  if (in_dip) {  // come back up
-    in_dip = false;
-    factor = random(85, 101) / 100.0;
-    next_change = now + (burst_left ? random(30, 160) : random(400, 3500));
-  } else {       // dip
-    if (burst_left == 0) burst_left = random(1, 7);
-    --burst_left;
-    in_dip = true;
-    factor = (random(10) < 3) ? 0 : random(5, 60) / 100.0;
-    next_change = now + random(20, 130);
-  }
-  return factor;
-}
-
-// one last sputter after A in step 1: a few rapid flares and dropouts, then cut.
-#define SPUTTER_MS 700
-float sputterFactor(unsigned long now) {
-  static float factor = 1;
-  static unsigned long next_change = 0;
-  static bool on = true;
-
-  if ((long)(now - next_change) >= 0) {
-    on = !on;
-    factor = on ? random(100, 180) / 100.0 : random(0, 20) / 100.0;  // flare above the dim level
-    next_change = now + random(30, 110);
-  }
-  return factor;
-}
-
 
 /////////////////////////////// buttons ////////////////////////////////////
 
@@ -282,15 +256,7 @@ uint8_t pollButtons(unsigned long now) {
 void handleButtons(uint8_t pressed) {
   if (pressed & 0b0001) {  // A: advance
     Serial.println(F("A"));
-    if (g_step == 1) {
-      // the spell fails: one last sputter, then a cut to black (step 2)
-      g_step = 2;
-      g_sputtering = true;
-      g_sputter_start_ms = millis();
-      Serial.println(F("step 2: sputter, then black"));
-    } else if (g_step < LAST_STEP) {
-      goToStep(g_step + 1, stepFadeMs(g_step + 1), true);
-    }
+    if (g_step < LAST_STEP) goToStep(g_step + 1, stepFadeMs(g_step + 1), true);
   }
   if (pressed & 0b0010) {  // B: back
     Serial.println(F("B"));
@@ -322,7 +288,10 @@ void setup() {
     active_color[n++] = c;
   }
 
-  for (uint8_t i = 0; i < NUM_COLORS; ++i) g_level[i] = g_fade_from[i] = g_fade_to[i] = 0;
+  for (uint8_t i = 0; i < NUM_COLORS; ++i) {
+    g_level[i] = g_fade_from[i] = g_fade_to[i] = 0;
+    g_min_lit[i] = minLitLevel(PALETTE[active_color[i]]);
+  }
 
   pixels.begin();
   pixels.setBrightness(255);
@@ -334,27 +303,21 @@ void setup() {
 }
 
 void loop() {
-  unsigned long now = millis();
-  handleButtons(pollButtons(now));
+  handleButtons(pollButtons(millis()));
 
-  float shown[NUM_COLORS];
+  // read the clock again: a press just stamped fade starts with millis(), and an
+  // older "now" could be 1 ms earlier, which makes the fade look long finished
+  // (unsigned wraparound) and flashes the group to full for a frame.
+  updateFade(millis());
+  render(g_level);
 
-  if (g_sputtering) {
-    if (now - g_sputter_start_ms >= SPUTTER_MS) {
-      // cut to black
-      g_sputtering = false;
-      for (uint8_t i = 0; i < NUM_COLORS; ++i) g_level[i] = g_fade_from[i] = g_fade_to[i] = 0;
-      for (uint8_t i = 0; i < NUM_COLORS; ++i) g_fade_duration_ms[i] = 0;
-      for (uint8_t i = 0; i < NUM_COLORS; ++i) shown[i] = 0;
-    } else {
-      for (uint8_t i = 0; i < NUM_COLORS; ++i) shown[i] = g_level[i];
-      shown[0] = SPELL_FAIL_LEVEL * sputterFactor(now);
-    }
-  } else {
-    updateFade(now);
-    for (uint8_t i = 0; i < NUM_COLORS; ++i) shown[i] = g_level[i];
-    if (g_step == 1 && fadeDone(0, now)) shown[0] *= flickerFactor(now);
+#if TIMING_LOG
+  // timestamp these lines on the PC: real seconds between them vs the millis
+  // printed shows whether the clock keeps time while the LEDs are being sent.
+  static unsigned int frames = 0;
+  if (++frames >= 500) {
+    frames = 0;
+    Serial.print(F("t ")); Serial.println(millis());
   }
-
-  render(shown);
+#endif
 }

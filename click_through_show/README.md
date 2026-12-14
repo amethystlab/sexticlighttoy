@@ -2,7 +2,7 @@
 
 A cue-by-cue light show for **fixture 2**, run by an operator with a 4-button RF remote.
 
-The story: a spell is cast, but it's too weak. A dim purple flickers like a failing bulb, then sputters out. Later the spell works: purple comes up in stages, then the rainbow builds one color at a time until every cone is lit.
+The story: a spell is cast. Purple comes up in stages, then the rainbow builds one color at a time until every cone is lit.
 
 ## Hardware
 
@@ -24,12 +24,12 @@ The story: a spell is cast, but it's too weak. A dim purple flickers like a fail
 | step | what you see |
 |---|---|
 | 0 | black |
-| 1 | dim purple fades up, then flickers until A |
-| 2 | one last sputter, then a cut to black |
-| 3–5 | purple: dim, brighter, full |
-| 6+ | one more color group fades in per press, until the rainbow is complete |
+| 1–3 | purple: dim, brighter, full |
+| 4+ | one more color group fades in per press, until the rainbow is complete |
 
 Pressing A mid-fade doesn't stretch the unfinished fade: each color group fades on its own clock.
+
+Fades skip the invisible stretch near black: a fade up starts at the dimmest level that actually lights (so a press shows at once), and a fade down ends there and then drops to black.
 
 ## Tuning
 
@@ -37,7 +37,8 @@ Everything is in the `USER-SET` block at the top of `click_through_show.ino`:
 
 - `NUM_COLORS`: 7, or 6 to drop `DROPPED_COLOR` (indigo by default).
 - Palette RGB values (tune by eye for an even-looking rainbow) and each color's fade-in seconds.
-- `OPENING_FADE_SECONDS` and the purple levels for steps 1–5.
+- `OPENING_FADE_SECONDS` and the purple levels for steps 1–3.
+- `MIN_LIT_PWM`: the dimmest visible output (PWM on a color's brightest channel) that fades start from. Raise it if the first lit level is too faint to notice.
 - `USE_GAMMA` / `GAMMA`, `BACK_FADE_SECONDS`, `HOME_FADE_SECONDS`.
 - `REHEARSAL_SPEEDUP`: set to e.g. 10 to run every show fade 10× faster for testing.
 
