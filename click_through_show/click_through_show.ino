@@ -29,7 +29,12 @@
 
 #define REHEARSAL_SPEEDUP 1     // e.g. 10 makes every show fade 10x faster, for testing
 
-#define TIMING_LOG 1            // 1: print millis() every 500 frames, to compare with a real clock
+// the last step: the finished rainbow starts moving.  each cone crossfades through
+// the colors in rainbow order, so the rainbow flows out from the purple edge.
+#define MOTION_SECONDS_PER_COLOR 3.0  // time for a cone to move on to the next color
+#define MOTION_RAMP_SECONDS      5.0  // the motion speeds up from standstill over this long
+
+#define TIMING_LOG 0            // 1: print the show clock (and millis()) every 500 frames, to compare with a real clock
 
 // the dimmest visible output: PWM value on a color's brightest channel.  fades
 // skip the invisible stretch below this, so a press shows up at once.  raise it
@@ -70,8 +75,8 @@ struct PaletteEntry {
 // the full rainbow, in order.  purple's fade_seconds is unused (see OPENING_FADE_SECONDS).
 const PaletteEntry PALETTE[ALL_COLORS] = {
   {"purple", 160,   0, 255,   0},
-  {"indigo",  75,   0, 255,  60},
-  {"blue",     0,   0, 255,  60},
+  {"indigo",  20,   0, 255,  60},
+  {"blue",     0,  80, 255,  60},
   {"green",    0, 255,   0,  60},
   {"yellow", 255, 200,   0,  60},
   {"orange", 255,  80,   0,  60},
@@ -102,8 +107,8 @@ const uint8_t CONE_GROUP[20] =        {0, 0, 0, 4, 1, 1, 5, 4, 4, 4, 3, 3, 2, 2,
 
 #define NUM_OPENING_STEPS 4                            // steps 0..3
 #define FULL_PURPLE_STEP (NUM_OPENING_STEPS - 1)       // after this, one color per step
-#define NUM_STEPS (NUM_OPENING_STEPS + NUM_COLORS - 1) // then one step per further color
-#define LAST_STEP (NUM_STEPS - 1)
+#define MOTION_STEP (NUM_OPENING_STEPS + NUM_COLORS - 1) // after one step per further color
+#define LAST_STEP MOTION_STEP
 
 Adafruit_NeoPixel pixels(NUM_PIXELS, NEOPIXEL_PIN, NEO_RGBW + NEO_KHZ800);
 
@@ -117,6 +122,43 @@ float         g_fade_to[NUM_COLORS];
 unsigned long g_fade_start_ms[NUM_COLORS];     // each group fades on its own clock, so
 unsigned long g_fade_duration_ms[NUM_COLORS];  // advancing never stretches an unfinished fade
 float         g_min_lit[NUM_COLORS];      // lowest level that actually lights, per group
+
+// rainbow motion: how far, in colors, every cone has moved along the rainbow.
+// 0 (or any multiple of NUM_COLORS) is the still rainbow.
+float         g_motion = 0;
+float         g_motion_speed = 0;         // colors per second, ramping up in MOTION_STEP
+bool          g_gliding = false;          // leaving MOTION_STEP: easing back to the still rainbow
+float         g_glide_from, g_glide_to;
+unsigned long g_glide_start_ms, g_glide_ms;
+
+
+/////////////////////////////// clock ////////////////////////////////////
+
+// millis() loses time here: pixels.show() keeps interrupts off for ~5.6 ms per
+// frame, so timer0's overflow interrupts are dropped and millis() runs ~2.5x
+// slow.  instead, keep time with timer1, which counts in hardware with
+// interrupts off.  at /1024 it ticks every 64 us and wraps every 4.19 s; we
+// read it every frame (a few ms) and accumulate, so no interrupt is needed.
+// (timer1 also drives PWM on pins 9 and 10; this sketch uses neither for PWM.)
+
+void startShowClock() {
+  TCCR1A = 0;
+  TCCR1B = (1 << CS12) | (1 << CS10);  // normal mode, clk/1024
+  TCNT1 = 0;
+}
+
+// milliseconds since startShowClock().  call at least every 4 s.
+unsigned long showMillis() {
+  static uint16_t last_count = 0;
+  static unsigned long ms = 0;
+  static unsigned long us_left = 0;
+  uint16_t count = TCNT1;
+  us_left += (uint16_t)(count - last_count) * 64UL;
+  last_count = count;
+  ms += us_left / 1000;
+  us_left %= 1000;
+  return ms;
+}
 
 
 /////////////////////////////// color output ////////////////////////////////
@@ -144,9 +186,23 @@ void render(const float *levels) {
 
   for (uint8_t cone = 0; cone < NUM_CONES; ++cone) {
     uint8_t grp = CONE_GROUP[cone];
-    const PaletteEntry &p = PALETTE[active_color[grp]];
     float s = scale[grp];
-    coneColor(cone, p.r * s + 0.5, p.g * s + 0.5, p.b * s + 0.5);
+
+    // where this cone is in the rainbow: its own color, moved back by g_motion,
+    // so each color travels outward from the purple edge.  between two colors,
+    // crossfade.
+    float pos = grp - g_motion;
+    pos -= NUM_COLORS * floor(pos / NUM_COLORS);  // wrap into 0..NUM_COLORS
+    uint8_t c0 = (uint8_t)pos;
+    if (c0 >= NUM_COLORS) c0 = 0;                 // float rounding at the wrap
+    uint8_t c1 = (c0 + 1) % NUM_COLORS;
+    float f = pos - c0;
+    const PaletteEntry &p = PALETTE[active_color[c0]];
+    const PaletteEntry &q = PALETTE[active_color[c1]];
+    float r = p.r + f * (q.r - p.r);
+    float g = p.g + f * (q.g - p.g);
+    float b = p.b + f * (q.b - p.b);
+    coneColor(cone, r * s + 0.5, g * s + 0.5, b * s + 0.5);
   }
   pixels.show();
 }
@@ -169,6 +225,7 @@ void stepTarget(uint8_t step, float *levels) {
 
 // fade time when arriving at a step by advancing
 unsigned long stepFadeMs(uint8_t step) {
+  if (step == MOTION_STEP) return 0;  // no brightness change; the motion ramps up instead
   float seconds = (step < NUM_OPENING_STEPS)
                     ? OPENING_FADE_SECONDS[step]
                     : PALETTE[active_color[step - FULL_PURPLE_STEP]].fade_seconds;
@@ -183,7 +240,7 @@ void goToStep(uint8_t step, unsigned long fade_ms, bool keep_unchanged) {
   g_step = step;
   float target[NUM_COLORS];
   stepTarget(step, target);
-  unsigned long now = millis();
+  unsigned long now = showMillis();
   for (uint8_t i = 0; i < NUM_COLORS; ++i) {
     if (keep_unchanged && target[i] == g_fade_to[i]) continue;
     g_fade_from[i] = g_level[i];
@@ -192,9 +249,24 @@ void goToStep(uint8_t step, unsigned long fade_ms, bool keep_unchanged) {
     g_fade_duration_ms[i] = fade_ms;
   }
 
+  if (step == MOTION_STEP) {
+    g_gliding = false;           // set off from wherever the colors are now
+  } else if (g_motion != 0 || g_gliding) {
+    // leaving the motion: ease the colors back to the still rainbow, the short
+    // way round, over the same time as the brightness fade
+    g_motion_speed = 0;
+    g_gliding = true;
+    g_glide_from = g_motion;
+    g_glide_to = (g_motion > NUM_COLORS / 2.0) ? NUM_COLORS : 0;
+    g_glide_start_ms = now;
+    g_glide_ms = fade_ms;
+  }
+
   Serial.print(F("step ")); Serial.print(step); Serial.print(F(" of ")); Serial.print(LAST_STEP);
   Serial.print(F(", fade ")); Serial.print(fade_ms / 1000.0); Serial.print(F("s"));
-  if (step > FULL_PURPLE_STEP) {
+  if (step == MOTION_STEP) {
+    Serial.print(F(", rainbow in motion"));
+  } else if (step > FULL_PURPLE_STEP) {
     Serial.print(F(", adding ")); Serial.print(PALETTE[active_color[step - FULL_PURPLE_STEP]].name);
   }
   Serial.println();
@@ -214,6 +286,32 @@ void updateFade(unsigned long now) {
       if (to < from && to < g_min_lit[i]) to = g_min_lit[i];
       float t = (float)elapsed / g_fade_duration_ms[i];
       g_level[i] = from + t * (to - from);
+    }
+  }
+}
+
+// advance the rainbow motion: in MOTION_STEP, ramp up to speed and keep moving;
+// after leaving it, glide back to the still rainbow.
+void updateMotion(unsigned long now) {
+  static unsigned long last_ms = 0;
+  float dt = (now - last_ms) / 1000.0;
+  last_ms = now;
+
+  if (g_step == MOTION_STEP) {
+    const float top_speed = REHEARSAL_SPEEDUP / MOTION_SECONDS_PER_COLOR;
+    g_motion_speed += top_speed * dt / (MOTION_RAMP_SECONDS / REHEARSAL_SPEEDUP);
+    if (g_motion_speed > top_speed) g_motion_speed = top_speed;
+    g_motion += g_motion_speed * dt;
+    if (g_motion >= NUM_COLORS) g_motion -= NUM_COLORS;
+  } else if (g_gliding) {
+    unsigned long elapsed = now - g_glide_start_ms;
+    if (elapsed >= g_glide_ms) {
+      g_gliding = false;
+      g_motion = 0;
+    } else {
+      float t = (float)elapsed / g_glide_ms;
+      t = t * t * (3 - 2 * t);  // ease in and out
+      g_motion = g_glide_from + t * (g_glide_to - g_glide_from);
     }
   }
 }
@@ -293,6 +391,7 @@ void setup() {
     g_min_lit[i] = minLitLevel(PALETTE[active_color[i]]);
   }
 
+  startShowClock();  // before anything reads showMillis()
   pixels.begin();
   pixels.setBrightness(255);
   render(g_level);
@@ -303,12 +402,14 @@ void setup() {
 }
 
 void loop() {
-  handleButtons(pollButtons(millis()));
+  handleButtons(pollButtons(showMillis()));
 
-  // read the clock again: a press just stamped fade starts with millis(), and an
-  // older "now" could be 1 ms earlier, which makes the fade look long finished
+  // read the clock again: a press just stamped fade starts with showMillis(), and
+  // an older "now" could be 1 ms earlier, which makes the fade look long finished
   // (unsigned wraparound) and flashes the group to full for a frame.
-  updateFade(millis());
+  unsigned long now = showMillis();
+  updateFade(now);
+  updateMotion(now);
   render(g_level);
 
 #if TIMING_LOG
@@ -317,7 +418,8 @@ void loop() {
   static unsigned int frames = 0;
   if (++frames >= 500) {
     frames = 0;
-    Serial.print(F("t ")); Serial.println(millis());
+    Serial.print(F("t ")); Serial.print(showMillis());
+    Serial.print(F(" millis ")); Serial.println(millis());
   }
 #endif
 }

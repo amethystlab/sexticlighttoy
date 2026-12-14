@@ -2,7 +2,7 @@
 
 A cue-by-cue light show for **fixture 2**, run by an operator with a 4-button RF remote.
 
-The story: a spell is cast. Purple comes up in stages, then the rainbow builds one color at a time until every cone is lit.
+The story: a spell is cast. Purple comes up in stages, then the rainbow builds one color at a time until every cone is lit, and finally the rainbow starts to move.
 
 ## Hardware
 
@@ -25,7 +25,8 @@ The story: a spell is cast. Purple comes up in stages, then the rainbow builds o
 |---|---|
 | 0 | black |
 | 1–3 | purple: dim, brighter, full |
-| 4+ | one more color group fades in per press, until the rainbow is complete |
+| 4–9 | one more color group fades in per press, until the rainbow is complete |
+| 10 | the rainbow moves: every cone crossfades through the colors in order, so the rainbow flows out from the purple edge. B glides back to the still rainbow. |
 
 Pressing A mid-fade doesn't stretch the unfinished fade: each color group fades on its own clock.
 
@@ -40,7 +41,13 @@ Everything is in the `USER-SET` block at the top of `click_through_show.ino`:
 - `OPENING_FADE_SECONDS` and the purple levels for steps 1–3.
 - `MIN_LIT_PWM`: the dimmest visible output (PWM on a color's brightest channel) that fades start from. Raise it if the first lit level is too faint to notice.
 - `USE_GAMMA` / `GAMMA`, `BACK_FADE_SECONDS`, `HOME_FADE_SECONDS`.
+- `MOTION_SECONDS_PER_COLOR` (how long a cone takes to move on to the next color) and `MOTION_RAMP_SECONDS` (how long the motion takes to come up to speed).
 - `REHEARSAL_SPEEDUP`: set to e.g. 10 to run every show fade 10× faster for testing.
+- `TIMING_LOG`: prints the show clock every 500 frames, to check it against a real clock.
+
+## Timing
+
+`millis()` can't be trusted here: sending 140 RGBW pixels keeps interrupts off for about 5.6 ms a frame, and timer0 loses its overflows, so `millis()` ran about 2.5× slow. The show keeps time with timer1 instead (`showMillis()`), which counts in hardware regardless. So timer1 is taken, and pins 9 and 10 can't do PWM.
 
 ## Cone groups
 
