@@ -42,6 +42,7 @@ Everything is in the `USER-SET` block at the top of `click_through_show.ino`:
 - `MIN_LIT_PWM`: the dimmest visible output (PWM on a color's brightest channel) that fades start from. Raise it if the first lit level is too faint to notice.
 - `USE_GAMMA` / `GAMMA`, `BACK_FADE_SECONDS`, `HOME_FADE_SECONDS`.
 - `MOTION_SECONDS_PER_COLOR` (how long a cone takes to move on to the next color) and `MOTION_RAMP_SECONDS` (how long the motion takes to come up to speed).
+- `MOTION_BLEND_GAMMA`: the shape of each crossfade in the moving rainbow. 1.0 mixes straight in light; above 1 the midpoints between colors dim, below 1 they brighten (below about 0.7, a fading channel snaps off near black). `USE_GAMMA` has no effect on the moving rainbow, since every color is at full level there.
 - `REHEARSAL_SPEEDUP`: set to e.g. 10 to run every show fade 10× faster for testing.
 - `TIMING_LOG`: prints the show clock every 500 frames, to check it against a real clock.
 

@@ -33,6 +33,10 @@
 // the colors in rainbow order, so the rainbow flows out from the purple edge.
 #define MOTION_SECONDS_PER_COLOR 3.0  // time for a cone to move on to the next color
 #define MOTION_RAMP_SECONDS      5.0  // the motion speeds up from standstill over this long
+// the shape of each crossfade between two colors.  1.0 mixes straight in light
+// (PWM).  above 1 the midpoints dim (a dip between colors); below 1 they
+// brighten (a bulge).  the colors themselves are unchanged.
+#define MOTION_BLEND_GAMMA       1.0
 
 #define TIMING_LOG 0            // 1: print the show clock (and millis()) every 500 frames, to compare with a real clock
 
@@ -75,7 +79,7 @@ struct PaletteEntry {
 // the full rainbow, in order.  purple's fade_seconds is unused (see OPENING_FADE_SECONDS).
 const PaletteEntry PALETTE[ALL_COLORS] = {
   {"purple", 160,   0, 255,   0},
-  {"indigo",  20,   0, 255,  60},
+  {"indigo",   0,   0, 255,  60},
   {"blue",     0,  80, 255,  60},
   {"green",    0, 255,   0,  60},
   {"yellow", 255, 200,   0,  60},
@@ -127,6 +131,8 @@ float         g_min_lit[NUM_COLORS];      // lowest level that actually lights, 
 // 0 (or any multiple of NUM_COLORS) is the still rainbow.
 float         g_motion = 0;
 float         g_motion_speed = 0;         // colors per second, ramping up in MOTION_STEP
+float         g_blend_in[NUM_COLORS][3];  // each group's r,g,b in blend space: 256 * (c/255)^(1/MOTION_BLEND_GAMMA)
+uint8_t       g_blend_out[257];           // back to PWM: 255 * (i/256)^MOTION_BLEND_GAMMA (pow() is too slow per frame)
 bool          g_gliding = false;          // leaving MOTION_STEP: easing back to the still rainbow
 float         g_glide_from, g_glide_to;
 unsigned long g_glide_start_ms, g_glide_ms;
@@ -180,6 +186,30 @@ float levelToScale(float level) {
 #endif
 }
 
+// build the blend tables for the moving rainbow (see MOTION_BLEND_GAMMA)
+void setupBlend() {
+  for (uint16_t i = 0; i <= 256; ++i) {
+    g_blend_out[i] = (uint8_t)(255 * pow(i / 256.0, MOTION_BLEND_GAMMA) + 0.5);
+  }
+  for (uint8_t c = 0; c < NUM_COLORS; ++c) {
+    const PaletteEntry &p = PALETTE[active_color[c]];
+    const uint8_t ch[3] = {p.r, p.g, p.b};
+    for (uint8_t k = 0; k < 3; ++k) {
+      g_blend_in[c][k] = 256 * pow(ch[k] / 255.0, 1.0 / MOTION_BLEND_GAMMA);
+    }
+  }
+}
+
+// blend space (0..256) -> PWM (0..255), interpolating the table so slow
+// crossfades stay smooth
+float blendToPwm(float x) {
+  if (x <= 0) return 0;
+  if (x >= 256) return 255;
+  uint16_t i = (uint16_t)x;
+  float frac = x - i;
+  return g_blend_out[i] + frac * (g_blend_out[i + 1] - g_blend_out[i]);
+}
+
 void render(const float *levels) {
   float scale[NUM_COLORS];
   for (uint8_t i = 0; i < NUM_COLORS; ++i) scale[i] = levelToScale(levels[i]);
@@ -197,12 +227,17 @@ void render(const float *levels) {
     if (c0 >= NUM_COLORS) c0 = 0;                 // float rounding at the wrap
     uint8_t c1 = (c0 + 1) % NUM_COLORS;
     float f = pos - c0;
-    const PaletteEntry &p = PALETTE[active_color[c0]];
-    const PaletteEntry &q = PALETTE[active_color[c1]];
-    float r = p.r + f * (q.r - p.r);
-    float g = p.g + f * (q.g - p.g);
-    float b = p.b + f * (q.b - p.b);
-    coneColor(cone, r * s + 0.5, g * s + 0.5, b * s + 0.5);
+    float rgb[3];
+    if (f == 0) {  // exactly on a color: use it as is
+      const PaletteEntry &p = PALETTE[active_color[c0]];
+      rgb[0] = p.r; rgb[1] = p.g; rgb[2] = p.b;
+    } else {       // between two: mix in blend space, then back to PWM
+      for (uint8_t ch = 0; ch < 3; ++ch) {
+        float x = g_blend_in[c0][ch] + f * (g_blend_in[c1][ch] - g_blend_in[c0][ch]);
+        rgb[ch] = blendToPwm(x);
+      }
+    }
+    coneColor(cone, rgb[0] * s + 0.5, rgb[1] * s + 0.5, rgb[2] * s + 0.5);
   }
   pixels.show();
 }
@@ -391,6 +426,7 @@ void setup() {
     g_min_lit[i] = minLitLevel(PALETTE[active_color[i]]);
   }
 
+  setupBlend();      // after active_color is filled in
   startShowClock();  // before anything reads showMillis()
   pixels.begin();
   pixels.setBrightness(255);
