@@ -36,7 +36,13 @@
 // the shape of each crossfade between two colors.  1.0 mixes straight in light
 // (PWM).  above 1 the midpoints dim (a dip between colors); below 1 they
 // brighten (a bulge).  the colors themselves are unchanged.
-#define MOTION_BLEND_GAMMA       1.0
+#define MOTION_BLEND_GAMMA       2.2
+
+// the party, one press after the motion: every cone cycles through the colors on
+// its own, each at its own speed, picking a new random speed now and then.
+#define PARTY_MIN_SECONDS_PER_COLOR 1.5
+#define PARTY_MAX_SECONDS_PER_COLOR 6.0
+#define PARTY_RESPEED_SECONDS       5.0  // about how often each cone picks a new speed
 
 #define TIMING_LOG 0            // 1: print the show clock (and millis()) every 500 frames, to compare with a real clock
 
@@ -53,9 +59,9 @@
 // fade time, in seconds, to reach each opening step.
 const float OPENING_FADE_SECONDS[4] = {
   0,     // step 0: black (not used; start, or D)
-  0.5,    // step 1: dim purple
-  0.5,    // step 2: brighter purple
-  0.5,    // step 3: full purple
+  0.1,    // step 1: dim purple
+  0.1,    // step 2: brighter purple
+  0.1,    // step 3: full purple
 };
 
 // the remote.  set for the RX480E: momentary, active-high.
@@ -112,7 +118,8 @@ const uint8_t CONE_GROUP[20] =        {0, 0, 0, 4, 1, 1, 5, 4, 4, 4, 3, 3, 2, 2,
 #define NUM_OPENING_STEPS 4                            // steps 0..3
 #define FULL_PURPLE_STEP (NUM_OPENING_STEPS - 1)       // after this, one color per step
 #define MOTION_STEP (NUM_OPENING_STEPS + NUM_COLORS - 1) // after one step per further color
-#define LAST_STEP MOTION_STEP
+#define PARTY_STEP (MOTION_STEP + 1)
+#define LAST_STEP PARTY_STEP
 
 Adafruit_NeoPixel pixels(NUM_PIXELS, NEOPIXEL_PIN, NEO_RGBW + NEO_KHZ800);
 
@@ -136,6 +143,18 @@ uint8_t       g_blend_out[257];           // back to PWM: 255 * (i/256)^MOTION_B
 bool          g_gliding = false;          // leaving MOTION_STEP: easing back to the still rainbow
 float         g_glide_from, g_glide_to;
 unsigned long g_glide_start_ms, g_glide_ms;
+
+// the party: each cone's own motion (same units as g_motion), its speed, the
+// speed it is easing toward, and when it next picks a new one.  g_party_w mixes
+// between the shared motion (0) and each cone's own (1); it eases between them
+// when the party starts or ends, so the cones converge back smoothly.
+float         g_cone_motion[NUM_CONES];
+float         g_cone_speed[NUM_CONES];
+float         g_cone_target_speed[NUM_CONES];
+unsigned long g_cone_respeed_ms[NUM_CONES];
+float         g_party_w = 0;
+float         g_party_w_from = 0, g_party_w_to = 0;
+unsigned long g_party_w_start_ms = 0, g_party_w_ms = 0;
 
 
 /////////////////////////////// clock ////////////////////////////////////
@@ -186,6 +205,15 @@ float levelToScale(float level) {
 #endif
 }
 
+// how far this cone has moved along the rainbow: the shared motion, or in the
+// party its own, mixed by g_party_w the short way round the color wheel
+float coneMotion(uint8_t cone) {
+  if (g_party_w <= 0) return g_motion;
+  float d = g_cone_motion[cone] - g_motion;
+  d -= NUM_COLORS * floor(d / NUM_COLORS + 0.5);  // wrap into -N/2..N/2
+  return g_motion + g_party_w * d;
+}
+
 // build the blend tables for the moving rainbow (see MOTION_BLEND_GAMMA)
 void setupBlend() {
   for (uint16_t i = 0; i <= 256; ++i) {
@@ -221,7 +249,7 @@ void render(const float *levels) {
     // where this cone is in the rainbow: its own color, moved back by g_motion,
     // so each color travels outward from the purple edge.  between two colors,
     // crossfade.
-    float pos = grp - g_motion;
+    float pos = grp - coneMotion(cone);
     pos -= NUM_COLORS * floor(pos / NUM_COLORS);  // wrap into 0..NUM_COLORS
     uint8_t c0 = (uint8_t)pos;
     if (c0 >= NUM_COLORS) c0 = 0;                 // float rounding at the wrap
@@ -260,11 +288,28 @@ void stepTarget(uint8_t step, float *levels) {
 
 // fade time when arriving at a step by advancing
 unsigned long stepFadeMs(uint8_t step) {
-  if (step == MOTION_STEP) return 0;  // no brightness change; the motion ramps up instead
+  if (step >= MOTION_STEP) return 0;  // no brightness change; the motion ramps up instead
   float seconds = (step < NUM_OPENING_STEPS)
                     ? OPENING_FADE_SECONDS[step]
                     : PALETTE[active_color[step - FULL_PURPLE_STEP]].fade_seconds;
   return (unsigned long)(seconds * 1000.0 / REHEARSAL_SPEEDUP);
+}
+
+// the party: give a cone a new random speed to ease toward, and a time to pick again
+void pickPartySpeed(uint8_t c, unsigned long now) {
+  float seconds = PARTY_MIN_SECONDS_PER_COLOR
+                + (PARTY_MAX_SECONDS_PER_COLOR - PARTY_MIN_SECONDS_PER_COLOR) * random(1001) / 1000.0;
+  g_cone_target_speed[c] = REHEARSAL_SPEEDUP / seconds;
+  float wait = PARTY_RESPEED_SECONDS * random(50, 151) / 100.0;  // 0.5x .. 1.5x
+  g_cone_respeed_ms[c] = now + (unsigned long)(wait * 1000 / REHEARSAL_SPEEDUP);
+}
+
+// ease g_party_w toward `to` over `ms`
+void startPartyMix(float to, unsigned long ms, unsigned long now) {
+  g_party_w_from = g_party_w;
+  g_party_w_to = to;
+  g_party_w_start_ms = now;
+  g_party_w_ms = ms;
 }
 
 // begin fading from what's displayed now toward the steady state of `step`.
@@ -284,7 +329,26 @@ void goToStep(uint8_t step, unsigned long fade_ms, bool keep_unchanged) {
     g_fade_duration_ms[i] = fade_ms;
   }
 
-  if (step == MOTION_STEP) {
+  if (step == PARTY_STEP) {
+    if (g_party_w <= 0) {
+      // set every cone off on its own from exactly where it is, at the shared
+      // speed; the speeds then drift apart
+      for (uint8_t c = 0; c < NUM_CONES; ++c) {
+        g_cone_motion[c] = g_motion;
+        g_cone_speed[c] = g_motion_speed;
+        pickPartySpeed(c, now);
+      }
+      g_party_w = g_party_w_from = g_party_w_to = 1;
+      g_party_w_ms = 0;
+    } else {
+      startPartyMix(1, BACK_FADE_SECONDS * 1000, now);  // back in mid-convergence
+    }
+  } else if (g_party_w > 0 || g_party_w_to > 0) {
+    // leaving the party: the cones converge back onto the shared motion
+    startPartyMix(0, fade_ms, now);
+  }
+
+  if (step >= MOTION_STEP) {
     g_gliding = false;           // set off from wherever the colors are now
   } else if (g_motion != 0 || g_gliding) {
     // leaving the motion: ease the colors back to the still rainbow, the short
@@ -299,7 +363,9 @@ void goToStep(uint8_t step, unsigned long fade_ms, bool keep_unchanged) {
 
   Serial.print(F("step ")); Serial.print(step); Serial.print(F(" of ")); Serial.print(LAST_STEP);
   Serial.print(F(", fade ")); Serial.print(fade_ms / 1000.0); Serial.print(F("s"));
-  if (step == MOTION_STEP) {
+  if (step == PARTY_STEP) {
+    Serial.print(F(", party: every cone on its own"));
+  } else if (step == MOTION_STEP) {
     Serial.print(F(", rainbow in motion"));
   } else if (step > FULL_PURPLE_STEP) {
     Serial.print(F(", adding ")); Serial.print(PALETTE[active_color[step - FULL_PURPLE_STEP]].name);
@@ -325,6 +391,31 @@ void updateFade(unsigned long now) {
   }
 }
 
+// the party: move each cone at its own speed, easing that speed toward the
+// cone's latest random pick, and ease g_party_w in or out
+void updateParty(unsigned long now, float dt) {
+  if (g_party_w_ms == 0 || now - g_party_w_start_ms >= g_party_w_ms) {
+    g_party_w = g_party_w_to;
+  } else {
+    float t = (float)(now - g_party_w_start_ms) / g_party_w_ms;
+    t = t * t * (3 - 2 * t);  // ease in and out
+    g_party_w = g_party_w_from + t * (g_party_w_to - g_party_w_from);
+  }
+  if (g_party_w <= 0 && g_step != PARTY_STEP) return;  // no party: nothing to move
+
+  // the fastest cone gets up to speed from a standstill in MOTION_RAMP_SECONDS
+  const float accel = (float)REHEARSAL_SPEEDUP * REHEARSAL_SPEEDUP
+                    / (PARTY_MIN_SECONDS_PER_COLOR * MOTION_RAMP_SECONDS);
+  for (uint8_t c = 0; c < NUM_CONES; ++c) {
+    if ((long)(now - g_cone_respeed_ms[c]) >= 0) pickPartySpeed(c, now);
+    float dv = g_cone_target_speed[c] - g_cone_speed[c];
+    float most = accel * dt;
+    g_cone_speed[c] += (dv > most) ? most : (dv < -most) ? -most : dv;
+    g_cone_motion[c] += g_cone_speed[c] * dt;
+    if (g_cone_motion[c] >= NUM_COLORS) g_cone_motion[c] -= NUM_COLORS;
+  }
+}
+
 // advance the rainbow motion: in MOTION_STEP, ramp up to speed and keep moving;
 // after leaving it, glide back to the still rainbow.
 void updateMotion(unsigned long now) {
@@ -332,7 +423,9 @@ void updateMotion(unsigned long now) {
   float dt = (now - last_ms) / 1000.0;
   last_ms = now;
 
-  if (g_step == MOTION_STEP) {
+  updateParty(now, dt);
+
+  if (g_step >= MOTION_STEP) {  // in the party too, so B can return to it
     const float top_speed = REHEARSAL_SPEEDUP / MOTION_SECONDS_PER_COLOR;
     g_motion_speed += top_speed * dt / (MOTION_RAMP_SECONDS / REHEARSAL_SPEEDUP);
     if (g_motion_speed > top_speed) g_motion_speed = top_speed;
