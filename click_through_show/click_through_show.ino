@@ -21,10 +21,10 @@
 #define NUM_COLORS 7            // 7 or 6.  in the 6 case DROPPED_COLOR is left out.
 #define DROPPED_COLOR INDIGO    // which color disappears when NUM_COLORS == 6
 
-#define USE_GAMMA 0             // 1: fades are perceptually even.  0: raw linear PWM.
+#define USE_GAMMA 1             // 1: fades are perceptually even.  0: raw linear PWM.
 #define GAMMA 2.6
 
-#define BACK_FADE_SECONDS 1.0   // B: recovery fade to the previous step
+#define BACK_FADE_SECONDS 0.25   // B: recovery fade to the previous step
 #define HOME_FADE_SECONDS 1.0   // D: fade to black / start
 
 #define REHEARSAL_SPEEDUP 1     // e.g. 10 makes every show fade 10x faster, for testing
@@ -52,16 +52,16 @@
 #define MIN_LIT_PWM 1
 
 // purple, during the opening steps.  levels are perceptual brightness, 0..1.
-#define PURPLE_DIM_LEVEL   0.25 // step 1
-#define PURPLE_MID_LEVEL   0.55 // step 2
+#define PURPLE_DIM_LEVEL   0.10 // step 1
+#define PURPLE_MID_LEVEL   0.50 // step 2
                                 // step 3 is full
 
 // fade time, in seconds, to reach each opening step.
 const float OPENING_FADE_SECONDS[4] = {
   0,     // step 0: black (not used; start, or D)
-  0.1,    // step 1: dim purple
+  1,    // step 1: dim purple
   0.1,    // step 2: brighter purple
-  0.1,    // step 3: full purple
+  0.05,    // step 3: full purple
 };
 
 // the remote.  set for the RX480E: momentary, active-high.
